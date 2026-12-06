@@ -1,7 +1,21 @@
 import { div, svg } from "gpui-kit";
 import { h_flex, v_flex, ScrollHandle } from "gpui-base";
-import { closeOverlay, exec, keys, machines, openOverlay, panes, props, run, setShared, shared, spaces, window } from "herdr";
+import { checking, closeOverlay, exec, keys, layoutOptions, machines, openOverlay, panes, props, run, setShared, shared, spaces, window } from "herdr";
 import { coreMachines, DEFAULT_COLOR, PALETTE, markFill, place } from "./spaces.js";
+import {
+  ICON_CHOICES,
+  ICON_LABELS,
+  ICON_PREFS_KEY,
+  getMachineOverride,
+  iconPathForChoice,
+  machineIconPath,
+  osIconsEnabled,
+  parseOs,
+  readCachedOs,
+  reconcileIconPrefs,
+  withAutoOsPref,
+  withMachineOverride,
+} from "./os.js";
 
 export function formatShortcut(keys, mac) {
   const labels = mac
@@ -51,7 +65,7 @@ export function formatShortcut(keys, mac) {
 }
 
 export function icon(name, size) {
-  return svg(`mods/workspace-chrome/${name}.svg`).size(size).flex_none();
+  return svg(name.includes("/") ? name : `mods/workspace-chrome/${name}.svg`).size(size).flex_none();
 }
 
 export class SidebarMenu {
@@ -61,6 +75,7 @@ export class SidebarMenu {
     this.colors = false;
     this.focus = cx.focus_handle();
     this.focus.focus();
+    if (options.menu === "machine-icon") return;
     if (options.menu !== "space") {
       this.scroll = ScrollHandle.new();
       cx.spawn(async cx => {
@@ -108,6 +123,67 @@ export class SidebarMenu {
     ];
   }
 
+  machineIconItems() {
+    const machine = this.options.machine ?? null;
+    const close = () => closeOverlay(props().overlay);
+    const opts = layoutOptions();
+    const rawPrefs = shared(ICON_PREFS_KEY);
+    const cleaned = reconcileIconPrefs(opts, rawPrefs);
+    if (cleaned && !checking()) setShared(ICON_PREFS_KEY, cleaned);
+    const prefs = cleaned ?? rawPrefs;
+    const autoEnabled = osIconsEnabled(opts, prefs);
+    const override = getMachineOverride(prefs, machine);
+    const cachedOs = readCachedOs(typeof localStorage !== "undefined" ? localStorage : null);
+    const detected = machine ? cachedOs[machine]?.os ?? null : parseOs(window()?.platform);
+    const autoLabel = autoEnabled
+      ? (detected ? `Auto (${ICON_LABELS[detected]})` : "Auto (OS)")
+      : `Auto (${machine ? "Server" : "Monitor"})`;
+    const autoIcon = machineIconPath(machine, {
+      enabled: autoEnabled,
+      localPlatform: window()?.platform,
+      remoteOs: detected,
+    });
+    const currentPrefs = () => {
+      const curOpts = layoutOptions();
+      const curRaw = shared(ICON_PREFS_KEY);
+      return { curOpts, curPrefs: reconcileIconPrefs(curOpts, curRaw) ?? curRaw };
+    };
+    return [
+      {
+        label: autoLabel,
+        icon: autoIcon,
+        checked: override === null,
+        action: () => {
+          const { curPrefs } = currentPrefs();
+          setShared(ICON_PREFS_KEY, withMachineOverride(curPrefs, machine, null));
+          close();
+        },
+      },
+      ...ICON_CHOICES.map((choice, idx) => ({
+        label: ICON_LABELS[choice],
+        icon: iconPathForChoice(choice),
+        checked: override === choice,
+        separated: idx === 0,
+        action: () => {
+          const { curPrefs } = currentPrefs();
+          setShared(ICON_PREFS_KEY, withMachineOverride(curPrefs, machine, choice));
+          close();
+        },
+      })),
+      {
+        label: "Use OS icons",
+        icon: "settings",
+        hint: autoEnabled ? "On" : "Off",
+        separated: true,
+        action: () => {
+          const { curOpts, curPrefs } = currentPrefs();
+          const curEnabled = osIconsEnabled(curOpts, curPrefs);
+          setShared(ICON_PREFS_KEY, withAutoOsPref(curPrefs, !curEnabled, curOpts));
+        },
+      },
+    ];
+  }
+
   spaceItems() {
     const { space: id } = this.options;
     const command = (label, icon, name) => ({ label, icon, hint: formatShortcut(keys().find(b => b.section === "global"
@@ -137,7 +213,11 @@ export class SidebarMenu {
   }
 
   render(t) {
-    const menu = this.options.menu === "space" ? this.spaceItems() : this.machines();
+    const menu = this.options.menu === "space"
+      ? this.spaceItems()
+      : this.options.menu === "machine-icon"
+        ? this.machineIconItems()
+        : this.machines();
     const selected = shared("space.colors")?.[this.options.space] ?? DEFAULT_COLOR;
     return v_flex().id("sheet-side-menu").track_focus(this.focus).w_full().min_h(0).p(5).bg(t.popover).text_size(12.8)
       .when(Boolean(this.scroll) && menu.length > 9, el => el.h(300).overflow_y_scrollbar().mode("hover").track_scroll(this.scroll))

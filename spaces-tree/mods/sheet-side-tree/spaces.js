@@ -1,7 +1,9 @@
 // Spaces as a tree, cloned from Herdr's sheet-side (0.1.20): git, ordering, drag, colors
 // and the rail are its code. Ours: wide, a rounded card per machine (this computer too),
 // its spaces hanging off one line that drops from the machine's icon, worktrees one level
-// deeper under their checkout (see `cards`). Space marks gain "none" (the layout's option):
+// deeper under their checkout (see `cards`). Machine headers show each machine's OS icon
+// (macOS, Linux, Windows, BSD) when `os_icons` is enabled, falling back to monitor/server.
+// Space marks gain "none" (the layout's option):
 // no dot or letter in the tree, the space's number on the rail. After a space's name, the
 // repo its first terminal is in now, only where unusual: branch, ahead/behind. Click to
 // switch, right-click for its menu (the shipped sheet-side's), drag to reorder.
@@ -9,6 +11,17 @@
 import { div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { spaces, machines, panes, run, openOverlay, exec, hc, shared, setShared, watchFolder, window, checking, layoutOptions } from "herdr";
+import {
+  ICON_PREFS_KEY,
+  OS_RETRY_MS,
+  OS_STORAGE_KEY,
+  detectMachineOs,
+  getMachineOverride,
+  machineIconPath,
+  osIconsEnabled,
+  readCachedOs,
+  reconcileIconPrefs,
+} from "./os.js";
 
 // Where a space is now: its first terminal's live folder, else where it was made.
 // `ps`: panes(), read once by the caller (each read copies every pane).
@@ -147,6 +160,10 @@ export class SpaceList {
     this.activeAt = -1; // the active space's place among the list's children (headers and rows), -1 when not drawn
     this.machines = [];
     this.machinesLoaded = false;
+    this.machineOs = readCachedOs(typeof localStorage !== "undefined" ? localStorage : null);
+    this.osVerified = new Set();
+    this.osProbing = new Set();
+    this.osRetryAt = {};
     try {
       this.reconnecting = JSON.parse(localStorage.getItem("machines.reconnecting") ?? "{}");
       if (!this.reconnecting || typeof this.reconnecting !== "object" || Array.isArray(this.reconnecting)) this.reconnecting = {};
@@ -160,6 +177,11 @@ export class SpaceList {
     cx.timer.every(250, cx => { if (window()?.visible) this.checkNew(cx); });
   }
 
+  close() {
+    for (const pending of this.watching.values()) pending.cancel();
+    this.watching.clear();
+  }
+
   save(key, value) {
     if (this.persist) localStorage.setItem(key, JSON.stringify(value));
   }
@@ -170,6 +192,7 @@ export class SpaceList {
     for (const s of sp) if (!this.shown.has(s.id)) this.born[s.id] ??= now;
     const due = this.due(now, sp, panes(), ms);
     if (due.size) this.refreshGit(due, cx);
+    this.syncMachineOs(cx, sp, ms, now);
     if (sp.some((s) => !this.shown.has(s.id)) || this.orderingDue(now, ms)) cx.notify();
   }
 
@@ -207,7 +230,10 @@ export class SpaceList {
     const returned = new Set();
     for (const m of ms) {
       const ready = m.layout === "ready";
-      if (ready && this.ready[m.name] === false) returned.add(m.name);
+      if (ready && this.ready[m.name] === false) {
+        returned.add(m.name);
+        if (m.name) delete this.osRetryAt[m.name];
+      }
       this.ready[m.name] = ready;
     }
     const active = window()?.active;
@@ -241,6 +267,7 @@ export class SpaceList {
             repaired = true;
           }
           if (repaired) this.save("machines.reconnecting", this.reconnecting);
+          this.syncMachineOs(cx, spaces(), machines(), Date.now());
         }
       } catch {}
       cx.notify();
@@ -284,6 +311,8 @@ export class SpaceList {
         this.folded.delete(name);
         this.save("machines.folded", [...this.folded]);
         delete this.reconnecting[name];
+        this.osVerified.delete(name);
+        delete this.osRetryAt[name];
       } catch (e) {
         state.error = String(e.message ?? e);
         state.busy = false;
@@ -291,6 +320,96 @@ export class SpaceList {
       this.save("machines.reconnecting", this.reconnecting);
       this.refreshMachines(cx);
       cx.notify();
+    });
+  }
+
+  syncIconPrefs() {
+    const opts = layoutOptions();
+    const raw = shared(ICON_PREFS_KEY);
+    const cleaned = reconcileIconPrefs(opts, raw);
+    if (cleaned) {
+      if (this.persist) setShared(ICON_PREFS_KEY, cleaned);
+      return cleaned;
+    }
+    return raw;
+  }
+
+  machineIcon(m, prefs = shared(ICON_PREFS_KEY)) {
+    return machineIconPath(m, {
+      enabled: osIconsEnabled(layoutOptions(), prefs),
+      localPlatform: window()?.platform,
+      remoteOs: m ? this.machineOs[m]?.os : null,
+      override: getMachineOverride(prefs, m),
+    });
+  }
+
+  iconMenu(m) {
+    openOverlay({
+      mod: "sheet-side-tree",
+      kind: "popup",
+      width: 210,
+      height: 286,
+      props: { menu: "machine-icon", machine: m ?? null },
+    });
+  }
+
+  syncMachineOs(cx, sp, ms, now = Date.now()) {
+    const prefs = this.syncIconPrefs();
+    if (!osIconsEnabled(layoutOptions(), prefs)) return;
+    const names = new Set([
+      ...sp.map(s => s.machine).filter(Boolean),
+      ...this.machines.map(m => m.name).filter(Boolean),
+      ...ms.map(m => m.name).filter(Boolean),
+    ]);
+    for (const name of names) {
+      if (Object.hasOwn(this.reconnecting, name)) continue;
+      const machine = this.machines.find(k => k.name === name);
+      const ready = machine?.state === "connected" || ms.some(k => k.name === name && k.layout === "ready");
+      if (!ready) continue;
+      const id = machine?.id ?? null;
+      const cached = this.machineOs[name];
+      if (id && cached) {
+        if (!cached.id) {
+          cached.id = id;
+          this.save(OS_STORAGE_KEY, this.machineOs);
+        } else if (cached.id !== id) {
+          this.osVerified.delete(name);
+          delete this.osRetryAt[name];
+        }
+      }
+      if (this.osVerified.has(name) || this.osProbing.has(name)) continue;
+      if (now < (this.osRetryAt[name] ?? 0)) continue;
+      this.probeMachineOs(name, id, cx);
+    }
+  }
+
+  probeMachineOs(name, machineId, cx) {
+    this.osProbing.add(name);
+    cx.spawn(async cx => {
+      try {
+        const { ok, os } = await detectMachineOs(exec, name);
+        if (!ok) {
+          this.osRetryAt[name] = Date.now() + OS_RETRY_MS;
+          return;
+        }
+        this.osVerified.add(name);
+        delete this.osRetryAt[name];
+        const id = machineId ?? this.machines.find(k => k.name === name)?.id ?? null;
+        const prev = this.machineOs[name];
+        if (os) {
+          this.machineOs[name] = { os, id };
+          if (prev?.os !== os || prev?.id !== id) {
+            this.save(OS_STORAGE_KEY, this.machineOs);
+            cx.notify();
+          }
+        } else if (prev) {
+          delete this.machineOs[name];
+          this.save(OS_STORAGE_KEY, this.machineOs);
+          cx.notify();
+        }
+      } finally {
+        this.osProbing.delete(name);
+      }
     });
   }
 
@@ -432,7 +551,7 @@ export class SpaceList {
   }
 
   // The rows, under a header per machine once one isn't this computer.
-  grouped(t, collapsed, sp, ms, colors) {
+  grouped(t, collapsed, sp, ms, colors, iconPrefs) {
     const rows = this.ordered(sp, ms);
     const fromIndex = this.pressed === null ? -1 : sp.findIndex(s => s.id === this.pressed);
     const draw = r => {
@@ -450,7 +569,7 @@ export class SpaceList {
         || sp.some(s => (s.machine ?? null) === m && !this.shown.has(s.id));
     };
     const loadingRow = m => h_flex().id(`machine-loading-${m ?? "local"}`).h(28).flex_none().px(collapsed ? 0 : 8).items_center().when(collapsed, el => el.justify_center()).text_size(12).text_color(t.dim).child(collapsed ? "…" : "Loading…");
-    if (!collapsed) return this.cards(t, rows, remote, loading, fromIndex, sp, colors);
+    if (!collapsed) return this.cards(t, rows, remote, loading, fromIndex, sp, colors, iconPrefs);
     if (!remote.length) {
       if (loading(null) && !rows.length) return [loadingRow(null)];
       this.activeAt = rows.findIndex(r => r.w.active);
@@ -465,7 +584,7 @@ export class SpaceList {
       const rebuilt = this.rebuilt(machine) || !!repair;
       const login = machine?.state === "needs_login" ? `hc machine login ${m}` : null;
       const folded = this.folded.has(m);
-      const icon = svg(`mods/workspace-chrome/${m ? "server" : "monitor"}.svg`).size(13).flex_none();
+      const icon = svg(this.machineIcon(m, iconPrefs)).size(13).flex_none();
       const badge = div().absolute().right(-3).bottom(-2).size(6).rounded(3).border_1().border_color(t.chrome).bg(connected ? t.ansi2 : t.dim);
       const head = h_flex().id(`machine-${m ?? "local"}`).h(26).flex_none().px(collapsed ? 0 : 8).gap(7).items_center().text_size(11).text_color(t.dim)
         .when(collapsed, el => el.mt(4).w(RAIL_CELL).justify_center().rounded(6).tooltip(login ? `${m} needs a login: run ${login}. Click for Copy.` : m ? `${m} · ${connected ? "connected" : (machine?.state ?? "asleep").replace(/_/g, " ")}` : "This computer"))
@@ -475,6 +594,10 @@ export class SpaceList {
           folded ? this.folded.delete(m) : this.folded.add(m);
           this.save("machines.folded", [...this.folded]);
           cx.notify();
+        })
+        .on_mouse_down("right", (_e, cx) => {
+          cx.stop_propagation();
+          this.iconMenu(m);
         })
         .when(machine?.keeps_running_after_logout === false, el => el.child(div().id(`machine-logout-${m}`)
           .flex_none().text_color(t.blocked).tooltip("Agents stop when you disconnect. Click for the fix.")
@@ -521,7 +644,7 @@ export class SpaceList {
 
   // Wide: a card per machine, this computer first, its spaces as a tree. The list scrolls
   // by its direct children, so the active space is revealed through its card.
-  cards(t, rows, remote, loading, fromIndex, sp, colors) {
+  cards(t, rows, remote, loading, fromIndex, sp, colors, iconPrefs) {
     return [null, ...remote].map((m, n) => {
       const mine = rows.filter((r) => (r.w.machine ?? null) === m);
       const repair = this.reconnecting[m];
@@ -544,12 +667,16 @@ export class SpaceList {
           this.save("machines.folded", [...this.folded]);
           cx.notify();
         })
+        .on_mouse_down("right", (_e, cx) => {
+          cx.stop_propagation();
+          this.iconMenu(m);
+        })
         // The machine's line starts right under its icon.
         .when(body.length > 0, el => el.child(div().absolute().left(LINE).top(23).bottom(0).w(1).bg(lineColor(t))))
         .when(machine?.keeps_running_after_logout === false, el => el.child(div().id(`machine-logout-${m}`)
           .flex_none().text_color(t.blocked).tooltip("Agents stop when you disconnect. Click for the fix.")
           .on_click((_e, cx) => { cx.stop_propagation(); openOverlay({ mod: "machine-add", kind: "dialog", width: 560 }); }).child("⚠")))
-        .child(svg(`mods/workspace-chrome/${m ? "server" : "monitor"}.svg`).size(13).flex_none())
+        .child(svg(this.machineIcon(m, iconPrefs)).size(13).flex_none())
         .child(div().flex_1().truncate().child(m ?? "This computer"))
         .when(!connected && !rebuilt && !login, el => el.child(div().flex_none().font_normal().text_size(11).child((machine?.state ?? "asleep").replace(/_/g, " "))))
         .when(rebuilt, el => el.child(h_flex().flex_none().gap(3).items_center().font_normal().text_size(11)
@@ -781,6 +908,7 @@ export class SpaceList {
   }
 
   rows(t, collapsed, sp) {
+    const iconPrefs = this.syncIconPrefs();
     const ms = machines();
     const colors = { ...(shared("space.colors") ?? {}) };
     let changed = false;
@@ -805,6 +933,6 @@ export class SpaceList {
       changed = true;
     }
     if (changed) setShared("space.colors", colors);
-    return this.grouped(t, collapsed, sp, ms, colors);
+    return this.grouped(t, collapsed, sp, ms, colors, iconPrefs);
   }
 }

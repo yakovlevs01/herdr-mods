@@ -22,6 +22,10 @@ export default class SheetSide extends View {
     }
   }
 
+  close() {
+    this.spaces?.close();
+  }
+
   button(t, id, glyph, label, action) {
     return h_flex().id(id).size(26).flex_none().items_center().justify_center().rounded(7)
       .text_color(t.dim).hover(s => s.bg(t.hover).text_color(t.foreground)).cursor_pointer().tooltip(label)
